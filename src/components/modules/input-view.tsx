@@ -54,6 +54,11 @@ export default function InputView({ user, targetUserId }: Props) {
   // Get selected category object
   const selectedCategory = master?.categories.find((c) => c.id === categoryId)
   const isPindahDana = selectedCategory?.type === 'transfer'
+  // [FIX-ARISAN-BUG] Add investment flag — investment transactions also need to_account_id
+  // (e.g., BCA → Arisan, BCA → Saham, BCA → Deposito)
+  const isInvestment = selectedCategory?.type === 'investment'
+  // Unified flag: both PINDAH DANA and INVESTMENT require destination account
+  const needsToAccount = isPindahDana || isInvestment
 
   // Filtered subcategories based on selected category
   const filteredSubcategories = master
@@ -66,6 +71,12 @@ export default function InputView({ user, targetUserId }: Props) {
   // Reset subkategori when kategori changes
   useEffect(() => {
     setSubcategoryId('')
+  }, [categoryId])
+
+  // [FIX-ARISAN-BUG] Reset toAccountId when category changes (avoid stale state
+  // when switching from PINDAH DANA to INVESTMENT or vice versa)
+  useEffect(() => {
+    setToAccountId('')
   }, [categoryId])
 
   async function handleSubmit(e: React.FormEvent) {
@@ -83,13 +94,19 @@ export default function InputView({ user, targetUserId }: Props) {
       return
     }
 
-    // For PINDAH DANA, require to_account_id
-    if (isPindahDana && !toAccountId) {
-      setMsg({ type: 'error', text: 'Pindah dana wajib pilih akun tujuan' })
+    // [FIX-ARISAN-BUG] Both PINDAH DANA and INVESTMENT require to_account_id
+    // Without this, dashboard saldo akun tujuan (e.g., Arisan) nggak ke-update
+    if (needsToAccount && !toAccountId) {
+      setMsg({
+        type: 'error',
+        text: isInvestment
+          ? 'Transaksi investasi wajib pilih akun tujuan (e.g., Arisan, Saham, Deposito)'
+          : 'Pindah dana wajib pilih akun tujuan',
+      })
       return
     }
 
-    if (isPindahDana && toAccountId === accountId) {
+    if (needsToAccount && toAccountId === accountId) {
       setMsg({ type: 'error', text: 'Akun asal dan tujuan tidak boleh sama' })
       return
     }
@@ -106,7 +123,9 @@ export default function InputView({ user, targetUserId }: Props) {
         category_id: categoryId,
         subcategory_id: subcategoryId || null,
         account_id: accountId,
-        to_account_id: isPindahDana ? toAccountId : null,
+        // [FIX-ARISAN-BUG] Set to_account_id for both PINDAH DANA and INVESTMENT
+        // Before: only isPindahDana ? toAccountId : null (caused Arisan saldo bug)
+        to_account_id: needsToAccount ? toAccountId : null,
         amount: cleanNominal,
         type: txType,
         note: note.trim() || subcategoryId ? undefined : null,
@@ -223,12 +242,16 @@ export default function InputView({ user, targetUserId }: Props) {
           {selectedCategory && (
             <p className="text-[10px] text-pink-700/60 mt-1 px-1">
               Tipe: <b>{selectedCategory.type}</b>
+              {/* [FIX-ARISAN-BUG] Show hint for both PINDAH DANA and INVESTMENT */}
               {isPindahDana && ' · Mode: Pindah Dana (perlu akun asal & tujuan)'}
+              {isInvestment && ' · Mode: Investasi (perlu akun asal & akun investasi tujuan)'}
             </p>
           )}
         </div>
 
-        {/* Sub Kategori (skip for PINDAH DANA) */}
+        {/* Sub Kategori (skip for PINDAH DANA, but show for INVESTMENT) */}
+        {/* [FIX-ARISAN-BUG] Only skip for PINDAH DANA. INVESTMENT still needs subkategori
+            (Arisan, Saham, Deposito, dll) buat auto-resolve akun tujuan di SQL backfill */}
         {categoryId && !isPindahDana && (
           <div>
             <label className="block text-[11px] font-semibold uppercase tracking-wider text-pink-900/70 mb-1">
@@ -252,6 +275,13 @@ export default function InputView({ user, targetUserId }: Props) {
             {filteredSubcategories.length === 0 && (
               <p className="text-[10px] text-amber-700 mt-1 px-1">
                 ⚠️ Kategori ini belum punya subkategori. Buka tab Setting buat tambah.
+              </p>
+            )}
+            {/* [FIX-ARISAN-BUG] Hint untuk investment: subkategori match dengan akun investasi */}
+            {isInvestment && subcategoryId && (
+              <p className="text-[10px] text-pink-700/60 mt-1 px-1">
+                💡 Nama subkategori harus match dengan nama akun investasi tujuan
+                (e.g., subkategori "Arisan" → akun "Arisan").
               </p>
             )}
           </div>
@@ -279,30 +309,39 @@ export default function InputView({ user, targetUserId }: Props) {
         {/* Akun Asal (untuk semua transaksi) */}
         <div>
           <label className="block text-[11px] font-semibold uppercase tracking-wider text-pink-900/70 mb-1">
-            {isPindahDana ? '🏦 Dari Akun (Asal)' : '🏦 Akun'}
+            {isPindahDana ? '🏦 Dari Akun (Asal)' : isInvestment ? '🏦 Dari Akun (Sumber Dana)' : '🏦 Akun'}
           </label>
           <AccountSelect
             value={accountId}
             onChange={setAccountId}
-            placeholder={isPindahDana ? '-- Pilih Akun Asal --' : '-- Pilih Akun --'}
+            placeholder={isPindahDana ? '-- Pilih Akun Asal --' : isInvestment ? '-- Pilih Akun Sumber (Bank/E-wallet/Cash) --' : '-- Pilih Akun --'}
             groupedAccounts={groupedAccounts}
-            excludeInvestment={!isPindahDana && selectedCategory?.type !== 'investment'}
+            {/* [FIX-ARISAN-BUG] For INVESTMENT: source must be bank/ewallet/cash (exclude investment)
+                Before: excludeInvestment={!isPindahDana && selectedCategory?.type !== 'investment'}
+                This was buggy because for investment category, investment accounts WERE shown in source
+                (which is wrong — you don't invest FROM Saham TO Saham).
+                New logic: exclude investment from source UNLESS it's PINDAH DANA
+                (PINDAH DANA can transfer from any account type to any account type) */}
+            excludeInvestment={!isPindahDana}
             excludeId={toAccountId}
           />
         </div>
 
-        {/* Akun Tujuan (only for PINDAH DANA) */}
-        {isPindahDana && (
+        {/* Akun Tujuan (for PINDAH DANA and INVESTMENT) */}
+        {/* [FIX-ARISAN-BUG] Show for needsToAccount (both PINDAH DANA and INVESTMENT) */}
+        {needsToAccount && (
           <div>
             <label className="block text-[11px] font-semibold uppercase tracking-wider text-pink-900/70 mb-1">
-              🎯 Ke Akun (Tujuan)
+              {isInvestment ? '🎯 Ke Akun Investasi (Tujuan)' : '🎯 Ke Akun (Tujuan)'}
             </label>
             <AccountSelect
               value={toAccountId}
               onChange={setToAccountId}
-              placeholder="-- Pilih Akun Tujuan --"
+              placeholder={isInvestment ? '-- Pilih Akun Investasi --' : '-- Pilih Akun Tujuan --'}
               groupedAccounts={groupedAccounts}
               excludeId={accountId}
+              {/* [FIX-ARISAN-BUG] For INVESTMENT: destination should be investment accounts only */}
+              investmentOnly={isInvestment}
             />
           </div>
         )}
@@ -359,6 +398,7 @@ function AccountSelect({
   groupedAccounts,
   excludeInvestment = false,
   excludeId,
+  investmentOnly = false,
 }: {
   value: string
   onChange: (val: string) => void
@@ -366,6 +406,7 @@ function AccountSelect({
   groupedAccounts: ReturnType<typeof groupAccountsByType> | null
   excludeInvestment?: boolean
   excludeId?: string
+  investmentOnly?: boolean
 }) {
   if (!groupedAccounts) {
     return (
@@ -376,6 +417,40 @@ function AccountSelect({
   }
 
   const { cash, bank, ewallet, investment } = groupedAccounts
+
+  // [FIX-ARISAN-BUG] Special mode: only show investment accounts (for INVESTMENT destination)
+  if (investmentOnly) {
+    if (investment.length === 0) {
+      return (
+        <div className="w-full bg-amber-50 border border-amber-200 rounded-xl px-3.5 py-2 text-xs text-amber-700">
+          ⚠️ Belum ada akun investasi aktif. Buka tab <b>Setting</b> buat pilih akun investasi.
+        </div>
+      )
+    }
+    return (
+      <select
+        value={value}
+        onChange={(e) => onChange(e.target.value)}
+        required
+        className={cn(
+          'w-full bg-white/60 border rounded-xl px-3.5 py-2 text-sm',
+          value ? 'border-pink-200' : 'border-pink-200 text-pink-400'
+        )}
+      >
+        <option value="" disabled>{placeholder}</option>
+        <optgroup label="💰 INVESTASI">
+          {investment
+            .filter((a) => a.id !== excludeId)
+            .map((a) => (
+              <option key={a.id} value={a.id}>
+                {a.name}
+              </option>
+            ))}
+        </optgroup>
+      </select>
+    )
+  }
+
   const totalOptions =
     cash.length + bank.length + ewallet.length + (excludeInvestment ? 0 : investment.length)
 

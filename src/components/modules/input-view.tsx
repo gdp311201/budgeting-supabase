@@ -116,19 +116,34 @@ export default function InputView({ user, targetUserId }: Props) {
     try {
       const txType = determineTransactionType(selectedCategory?.type)
 
+      // [FIX-REDUNDANCY] For INVESTMENT: subkategori di-hidden di form,
+      // auto-derive dari nama akun investasi tujuan (e.g., akun "Arisan" → subcat "Arisan")
+      let finalSubcategoryId = subcategoryId
+      if (isInvestment && toAccountId && !finalSubcategoryId) {
+        const selectedAccount = master?.accounts.find((a) => a.id === toAccountId)
+        if (selectedAccount) {
+          const matchingSubcat = master?.subcategories.find(
+            (s) => s.name.toLowerCase() === selectedAccount.name.toLowerCase()
+          )
+          if (matchingSubcat) {
+            finalSubcategoryId = matchingSubcat.id
+          }
+        }
+      }
+
       // Insert main transaction (pass targetUserId for shared access)
       await createTransaction({
         user_id: user.id,
         transaction_date: date,
         category_id: categoryId,
-        subcategory_id: subcategoryId || null,
+        subcategory_id: finalSubcategoryId || null,
         account_id: accountId,
         // [FIX-ARISAN-BUG] Set to_account_id for both PINDAH DANA and INVESTMENT
         // Before: only isPindahDana ? toAccountId : null (caused Arisan saldo bug)
         to_account_id: needsToAccount ? toAccountId : null,
         amount: cleanNominal,
         type: txType,
-        note: note.trim() || subcategoryId ? undefined : null,
+        note: note.trim() || finalSubcategoryId ? undefined : null,
       }, targetUserId)
 
       setMsg({
@@ -249,10 +264,11 @@ export default function InputView({ user, targetUserId }: Props) {
           )}
         </div>
 
-        {/* Sub Kategori (skip for PINDAH DANA, but show for INVESTMENT) */}
-        {/* [FIX-ARISAN-BUG] Only skip for PINDAH DANA. INVESTMENT still needs subkategori
-            (Arisan, Saham, Deposito, dll) buat auto-resolve akun tujuan di SQL backfill */}
-        {categoryId && !isPindahDana && (
+        {/* Sub Kategori — skip for PINDAH DANA and INVESTMENT */}
+        {/* [FIX-REDUNDANCY] For INVESTMENT: subkategori auto-derived dari nama akun tujuan
+            (e.g., user pilih akun "Arisan" → subcat "Arisan" auto-set).
+            Avoids redundancy of asking user to pick "Arisan" twice. */}
+        {categoryId && !isPindahDana && !isInvestment && (
           <div>
             <label className="block text-[11px] font-semibold uppercase tracking-wider text-pink-900/70 mb-1">
               Sub Kategori
@@ -275,13 +291,6 @@ export default function InputView({ user, targetUserId }: Props) {
             {filteredSubcategories.length === 0 && (
               <p className="text-[10px] text-amber-700 mt-1 px-1">
                 ⚠️ Kategori ini belum punya subkategori. Buka tab Setting buat tambah.
-              </p>
-            )}
-            {/* [FIX-ARISAN-BUG] Hint untuk investment: subkategori match dengan akun investasi */}
-            {isInvestment && subcategoryId && (
-              <p className="text-[10px] text-pink-700/60 mt-1 px-1">
-                💡 Nama subkategori harus match dengan nama akun investasi tujuan
-                (e.g., subkategori "Arisan" → akun "Arisan").
               </p>
             )}
           </div>

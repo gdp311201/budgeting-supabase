@@ -52,7 +52,7 @@ create or replace function public.can_user_access(p_owner_id uuid)
 returns boolean
 language plpgsql
 security definer
-set search_path = pg_catalog, public, auth
+set search_path = pg_catalog, public, auth, pg_temp
 as $function$
 declare
   v_caller_id uuid := auth.uid();
@@ -109,7 +109,7 @@ create or replace function public.get_system_setting(p_key text)
 returns jsonb
 language sql
 security definer
-set search_path = pg_catalog, public
+set search_path = pg_catalog, public, pg_temp
 as $function$
   select value
   from public.system_settings
@@ -126,7 +126,7 @@ create or replace function public.check_feature_access(
 returns json
 language plpgsql
 security definer
-set search_path = pg_catalog, public, auth
+set search_path = pg_catalog, public, auth, pg_temp
 as $function$
 declare
   v_tier text;
@@ -193,7 +193,7 @@ create or replace function public.get_shareable_users()
 returns json
 language plpgsql
 security definer
-set search_path = pg_catalog, public, auth
+set search_path = pg_catalog, public, auth, pg_temp
 as $function$
 declare
   v_user_id uuid := auth.uid();

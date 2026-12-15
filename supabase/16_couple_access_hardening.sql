@@ -295,6 +295,50 @@ to authenticated
 using (id = auth.uid())
 with check (id = auth.uid());
 
+-- Entitlements must be enforced by the database, not only by client UI.
+-- The app currently writes selected_theme_id / selected_mascot_id directly.
+create or replace function public.enforce_profile_entitlements()
+returns trigger
+language plpgsql
+set search_path = pg_catalog, public, auth, pg_temp
+as $function$
+declare
+  v_access json;
+begin
+  -- Service-role/admin maintenance jobs may update profiles without an auth.uid().
+  if current_user not in ('authenticated', 'anon') then
+    return new;
+  end if;
+
+  if new.selected_theme_id is distinct from old.selected_theme_id
+     and new.selected_theme_id is not null then
+    v_access := public.can_use_theme(new.selected_theme_id);
+    if coalesce(v_access ->> 'status', '') <> 'success'
+       or coalesce((v_access ->> 'can_use')::boolean, false) is not true then
+      raise exception 'Theme selection is not permitted for this account'
+        using errcode = '42501';
+    end if;
+  end if;
+
+  if new.selected_mascot_id is distinct from old.selected_mascot_id
+     and new.selected_mascot_id is not null then
+    v_access := public.can_use_mascot(new.selected_mascot_id);
+    if coalesce(v_access ->> 'status', '') <> 'success'
+       or coalesce((v_access ->> 'can_use')::boolean, false) is not true then
+      raise exception 'Mascot selection is not permitted for this account'
+        using errcode = '42501';
+    end if;
+  end if;
+
+  return new;
+end;
+$function$;
+
+drop trigger if exists trg_enforce_profile_entitlements on public.profiles;
+create trigger trg_enforce_profile_entitlements
+before update of selected_theme_id, selected_mascot_id on public.profiles
+for each row execute function public.enforce_profile_entitlements();
+
 -- Accounts: owner or valid active partner gets full CRUD, while protected
 -- system accounts remain non-deletable.
 drop policy if exists "Accounts: select own or shared" on public.accounts;

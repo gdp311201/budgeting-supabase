@@ -95,6 +95,169 @@ $function$;
 revoke all on function public.can_user_access(uuid) from public, anon;
 grant execute on function public.can_user_access(uuid) to authenticated;
 
+-- Only the three intentionally public settings may be read by anonymous
+-- or authenticated clients. Future private keys remain private by default.
+drop policy if exists "Settings: public read" on public.system_settings;
+drop policy if exists "Settings: public allowlisted read" on public.system_settings;
+create policy "Settings: public allowlisted read"
+on public.system_settings
+for select
+to anon, authenticated
+using (key in ('announcement', 'maintenance_mode', 'site_config'));
+
+create or replace function public.get_system_setting(p_key text)
+returns jsonb
+language sql
+security definer
+set search_path = pg_catalog, public
+as $function$
+  select value
+  from public.system_settings
+  where key = p_key
+    and p_key in ('announcement', 'maintenance_mode', 'site_config');
+$function$;
+
+-- Prevent subscription/feature checks from being used to enumerate another
+-- user's tier. Admins may still query another account when needed.
+create or replace function public.check_feature_access(
+  p_feature text,
+  p_user_id uuid default auth.uid()
+)
+returns json
+language plpgsql
+security definer
+set search_path = pg_catalog, public, auth
+as $function$
+declare
+  v_tier text;
+  v_allowed boolean := false;
+  v_required text;
+  v_message text;
+begin
+  if auth.uid() is null or p_user_id is null then
+    return json_build_object('allowed', false, 'message', 'Not authenticated');
+  end if;
+
+  if p_user_id is distinct from auth.uid()
+     and not public.is_admin_user(auth.uid()) then
+    return json_build_object('allowed', false, 'message', 'Forbidden');
+  end if;
+
+  v_tier := public.get_current_tier(p_user_id);
+
+  v_required := case p_feature
+    when 'themes_all'         then 'premium'
+    when 'mascots_all'        then 'premium'
+    when 'mascots_vip'        then 'vip'
+    when 'share_partner'      then 'premium'
+    when 'export_reports'     then 'premium'
+    when 'custom_wallpaper'   then 'premium'
+    when 'cloud_backup'       then 'premium'
+    when 'priority_support'   then 'premium'
+    when 'early_access'       then 'premium'
+    when 'custom_categories'  then 'basic'
+    else 'basic'
+  end;
+
+  if v_tier in ('admin', 'vip') then
+    v_allowed := true;
+  elsif v_tier in ('premium', 'trial') then
+    v_allowed := v_required in ('basic', 'premium');
+  elsif v_tier = 'basic' then
+    v_allowed := v_required = 'basic';
+  else
+    v_allowed := false;
+  end if;
+
+  v_message := case
+    when v_allowed then null
+    when v_tier = 'expired' then 'Your subscription has expired. Please renew to access this feature.'
+    when v_tier = 'suspended' then 'Your account is suspended. Contact support.'
+    when v_tier = 'basic' then 'Upgrade to Premium to unlock this feature (Rp 88K/year).'
+    else 'This feature requires a higher tier.'
+  end;
+
+  return json_build_object(
+    'allowed', v_allowed,
+    'feature', p_feature,
+    'current_tier', v_tier,
+    'tier_required', v_required,
+    'message', v_message
+  );
+end;
+$function$;
+
+-- Return only the currently active, reciprocal partner. Historical,
+-- rejected, expired, and cancelled requests must not appear in account switch.
+create or replace function public.get_shareable_users()
+returns json
+language plpgsql
+security definer
+set search_path = pg_catalog, public, auth
+as $function$
+declare
+  v_user_id uuid := auth.uid();
+  v_result json;
+begin
+  if v_user_id is null then
+    return json_build_object('status', 'error', 'message', 'Not authenticated');
+  end if;
+
+  if public.get_current_tier(v_user_id) not in ('admin', 'vip', 'premium', 'trial') then
+    return json_build_object(
+      'status', 'error',
+      'message', 'Premium tier required to use shared access',
+      'shareable_users', '[]'::json
+    );
+  end if;
+
+  select coalesce(json_agg(json_build_object(
+    'user_id', partner_id,
+    'email', partner_email,
+    'full_name', partner_full_name,
+    'tier', partner_tier,
+    'relation', relation_type
+  )), '[]'::json)
+  into v_result
+  from (
+    select distinct on (partner_id)
+      partner_id, partner_email, partner_full_name, partner_tier, relation_type
+    from (
+      select
+        sa.shared_with_user_id as partner_id,
+        au.email as partner_email,
+        p.full_name as partner_full_name,
+        public.get_current_tier(sa.shared_with_user_id) as partner_tier,
+        'owner' as relation_type
+      from public.shared_access sa
+      join auth.users au on au.id = sa.shared_with_user_id
+      left join public.profiles p on p.id = sa.shared_with_user_id
+      where sa.owner_user_id = v_user_id
+        and sa.status = 'active'
+        and public.can_user_access(sa.shared_with_user_id)
+
+      union all
+
+      select
+        sa.owner_user_id as partner_id,
+        au.email as partner_email,
+        p.full_name as partner_full_name,
+        public.get_current_tier(sa.owner_user_id) as partner_tier,
+        'viewer' as relation_type
+      from public.shared_access sa
+      join auth.users au on au.id = sa.owner_user_id
+      left join public.profiles p on p.id = sa.owner_user_id
+      where sa.shared_with_user_id = v_user_id
+        and sa.status = 'active'
+        and public.can_user_access(sa.owner_user_id)
+    ) all_partners
+    order by partner_id, relation_type
+  ) deduped_partners;
+
+  return json_build_object('status', 'success', 'shareable_users', v_result);
+end;
+$function$;
+
 -- shared_access is readable by the two involved users, but all writes must
 -- go through SECURITY DEFINER pairing RPCs that validate consent and state.
 revoke all privileges on table public.shared_access from public, anon, authenticated;

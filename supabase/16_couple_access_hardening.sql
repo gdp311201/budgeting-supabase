@@ -14,6 +14,12 @@
 
 begin;
 
+-- Remove the default broad anon grants across the public API surface.
+-- Public system settings are the only intentionally anonymous table read.
+revoke all privileges on all tables in schema public from anon;
+grant select on table public.system_settings to anon;
+revoke all privileges on all sequences in schema public from anon;
+
 -- Fail closed rather than silently removing access if legacy data is
 -- already inconsistent. Current live inspection found no such rows.
 do $$
@@ -113,14 +119,11 @@ drop policy if exists "Profiles are insertable by owner" on public.profiles;
 drop policy if exists "Profiles are updatable by owner" on public.profiles;
 drop policy if exists "Profiles are viewable by owner or shared" on public.profiles;
 
-create policy "Profiles are viewable by owner or active partner"
+create policy "Profiles are viewable by owner"
 on public.profiles
 for select
 to authenticated
-using (
-  id = auth.uid()
-  or public.can_user_access(id)
-);
+using (id = auth.uid());
 
 create policy "Profiles are updatable by owner"
 on public.profiles
